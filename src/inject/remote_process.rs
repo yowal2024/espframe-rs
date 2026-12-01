@@ -150,6 +150,45 @@ pub struct KernelRemoteMemory<T: KernelTransport> {
     driver: KernelDriver<T>,
 }
 
+#[cfg(any(target_os = "android", test))]
+struct MapEntry {
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: Vec<u8>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn parse_maps_bytes(contents: &[u8]) -> Result<Vec<MapEntry>, RemoteError> {
+    contents
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let entry =
+                crate::procfs::parse_map_line(line).map_err(|_| RemoteError::AddressTranslation)?;
+            Ok(MapEntry {
+                start: entry.start,
+                end: entry.end,
+                offset: entry.offset,
+                path: entry
+                    .path
+                    .strip_suffix(b" (deleted)")
+                    .unwrap_or(entry.path)
+                    .to_vec(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "android", test))]
+fn module_bias(entries: &[MapEntry], path: &[u8]) -> Option<u64> {
+    entries
+        .iter()
+        .filter(|entry| entry.path == path)
+        .filter_map(|entry| entry.start.checked_sub(entry.offset))
+        .min()
+}
+
 // The kernel driver's CALL_MEMORY path accepts bounded transfers. Keep this
 // aligned with the main-branch upload path, which uses 1 MiB chunks.
 const MAX_KERNEL_MEMORY_WRITE: usize = 1024 * 1024;
@@ -223,13 +262,12 @@ impl<T: KernelTransport> TargetMemory for KernelRemoteMemory<T> {
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        attach_owned, detach_owned, AttachOwnership, AttachSyscalls, RemoteError, RemoteProcess,
-        TargetMemory,
+        attach_owned, detach_owned, module_bias, parse_maps_bytes, AttachOwnership, AttachSyscalls,
+        MapEntry, RemoteError, RemoteProcess, TargetMemory,
     };
     use core::ffi::{c_char, c_int, c_void};
     use std::ffi::CStr;
     use std::fs;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
     const NT_PRSTATUS: usize = 1;
@@ -659,13 +697,6 @@ mod android {
         }
     }
 
-    struct MapEntry {
-        start: u64,
-        end: u64,
-        offset: u64,
-        path: String,
-    }
-
     fn translate_local_address(
         pid: libc::pid_t,
         local: u64,
@@ -683,18 +714,25 @@ mod android {
                 crate::espframe_log!("remote.maps.local_address_missing");
                 RemoteError::AddressTranslation
             })?;
-        let source_name = Path::new(&source.path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                crate::espframe_log!("remote.maps.local_name_missing");
-                RemoteError::AddressTranslation
-            })?;
         let local_bias = module_bias(&local_maps, &source.path).ok_or_else(|| {
             crate::espframe_log!("remote.maps.local_bias_missing");
             RemoteError::AddressTranslation
         })?;
-        let target_module = expected_module.unwrap_or(source_name);
+        // Only the selected module's basename reaches the existing string API.
+        // Unrelated mappings never need UTF-8 validation or lossy conversion.
+        let target_module = match expected_module {
+            Some(name) => name,
+            None => source
+                .path
+                .rsplit(|&byte| byte == b'/')
+                .next()
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    crate::espframe_log!("remote.maps.local_name_missing");
+                    RemoteError::AddressTranslation
+                })?,
+        };
         let target_bias = memory.ModuleBase(pid, target_module).map_err(|error| {
             crate::espframe_log!(
                 "remote.maps.target_module_error",
@@ -707,42 +745,12 @@ mod android {
         super::rebase_local_address(local, local_bias, target_bias)
     }
 
-    fn module_bias(entries: &[MapEntry], path: &str) -> Option<u64> {
-        entries
-            .iter()
-            .filter(|entry| entry.path == path)
-            .filter_map(|entry| entry.start.checked_sub(entry.offset))
-            .min()
-    }
-
     fn parse_maps(path: &str) -> Result<Vec<MapEntry>, RemoteError> {
-        let contents =
-            fs::read_to_string(path).map_err(|_| RemoteError::OperationFailed("read proc maps"))?;
-        let mut entries = Vec::new();
-        for line in contents.lines() {
-            let mut fields = line.split_whitespace();
-            let range = fields.next().ok_or(RemoteError::AddressTranslation)?;
-            let _permissions = fields.next().ok_or(RemoteError::AddressTranslation)?;
-            let offset = fields.next().ok_or(RemoteError::AddressTranslation)?;
-            let _device = fields.next().ok_or(RemoteError::AddressTranslation)?;
-            let _inode = fields.next().ok_or(RemoteError::AddressTranslation)?;
-            let mapped_path = fields.collect::<Vec<_>>().join(" ");
-            let mapped_path = mapped_path
-                .strip_suffix(" (deleted)")
-                .unwrap_or(&mapped_path);
-            let (start, end) = range
-                .split_once('-')
-                .ok_or(RemoteError::AddressTranslation)?;
-            entries.push(MapEntry {
-                start: u64::from_str_radix(start, 16)
-                    .map_err(|_| RemoteError::AddressTranslation)?,
-                end: u64::from_str_radix(end, 16).map_err(|_| RemoteError::AddressTranslation)?,
-                offset: u64::from_str_radix(offset, 16)
-                    .map_err(|_| RemoteError::AddressTranslation)?,
-                path: mapped_path.to_owned(),
-            });
-        }
-        Ok(entries)
+        let contents = fs::read(path).map_err(|error| {
+            crate::espframe_log!("remote.maps.read_error", "path={} error={}", path, error);
+            RemoteError::OperationFailed("read proc maps")
+        })?;
+        parse_maps_bytes(&contents)
     }
 
     #[allow(dead_code)]
@@ -793,6 +801,32 @@ pub use android::AndroidRemoteProcess;
 #[cfg(test)]
 mod tests {
     use super::{attach_owned, detach_owned, AttachOwnership, AttachSyscalls, RemoteError};
+
+    #[test]
+    fn local_maps_preserve_raw_paths_without_aliasing_invalid_names() {
+        let entries = super::parse_maps_bytes(
+            b"1000-2000 rw-p 0 00:00 0 [anon:\xff]\n\
+            3000-4000 r--p 0 08:01 1 /data/with  spaces/\xff.so (deleted)\n\
+            4000-5000 r-xp 1000 08:01 1 /data/with  spaces/\xff.so (deleted)\n\
+            8000-9000 r-xp 0 08:01 2 /data/with  spaces/\xfe.so\n\
+            a000-b000 r-xp 2000 08:01 3 /apex/libc.so\n",
+        )
+        .unwrap();
+        assert_eq!(entries[1].path, b"/data/with  spaces/\xff.so");
+        assert_eq!(super::module_bias(&entries, &entries[1].path), Some(0x3000));
+        assert_eq!(super::module_bias(&entries, &entries[3].path), Some(0x8000));
+        let libc = entries
+            .iter()
+            .find(|entry| 0xa100 >= entry.start && 0xa100 < entry.end)
+            .unwrap();
+        assert_eq!(super::module_bias(&entries, &libc.path), Some(0x8000));
+    }
+
+    #[test]
+    fn local_maps_reject_corrupt_numeric_headers() {
+        assert!(super::parse_maps_bytes(b"\xff000-2000 r-xp 0 00:00 0 /libc.so\n").is_err());
+        assert!(super::parse_maps_bytes(b"2000-1000 r-xp 0 00:00 0 /libc.so\n").is_err());
+    }
 
     #[test]
     fn libc_injection_symbols_use_direct_local_resolution() {

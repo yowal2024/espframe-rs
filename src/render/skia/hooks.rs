@@ -275,11 +275,15 @@ pub fn initialize() -> Result<(), String> {
     if installed() {
         return Ok(());
     }
+    crate::espframe_log!("skia.initialize.begin");
     unsafe {
-        prepare()?;
+        prepare().map_err(|error| format!("Skia prepare: {error}"))?;
     }
-    let result = super::quiescence::with_idle_threads(|| unsafe { install() })?;
+    crate::espframe_log!("skia.prepare.ok");
+    let result = super::quiescence::with_idle_threads(|| unsafe { install() })
+        .map_err(|error| format!("Skia rendezvous: {error}"))?;
     if result == 1 {
+        crate::espframe_log!("skia.initialize.ready");
         Ok(())
     } else {
         Err("Skia hook installation failed".into())

@@ -11,6 +11,27 @@ const RELEASED: u32 = 5;
 const MAX_RENDER_THREADS: usize = 16;
 const MAX_PARTICIPANTS: usize = 1 + MAX_RENDER_THREADS;
 
+fn libc_text_range(maps: &[u8]) -> Result<(usize, usize), String> {
+    let entry = maps
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| crate::procfs::parse_map_line(line).ok())
+        .find(|entry| entry.permissions == b"r-xp" && entry.path.ends_with(b"/libc.so"))
+        .ok_or("Skia /proc/self/maps: libc text unavailable")?;
+    let start = usize::try_from(entry.start).map_err(|_| "Skia libc text start overflow")?;
+    let end = usize::try_from(entry.end).map_err(|_| "Skia libc text end overflow")?;
+    Ok((start, end))
+}
+
+fn tracer_pid(status: &[u8]) -> Result<u32, String> {
+    let value = status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"TracerPid:"))
+        .ok_or("Skia /proc/self/status: missing TracerPid")?;
+    crate::procfs::ascii_unsigned(value.trim_ascii(), 10)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| "Skia /proc/self/status: invalid TracerPid".into())
+}
+
 // Slot zero always belongs to SF/main (epoll); every other slot belongs to a
 // RenderEngine worker (futex). Keep the handler's storage bounded and resident.
 fn participants(
@@ -120,6 +141,7 @@ mod android {
     use super::*;
     use core::ffi::c_void;
     use std::{
+        os::unix::ffi::OsStrExt,
         sync::{Mutex, OnceLock},
         time::{Duration, Instant},
     };
@@ -235,19 +257,20 @@ mod android {
 
     fn render_threads() -> Result<Vec<i32>, String> {
         let mut render = Vec::new();
-        for entry in std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = match std::fs::read_to_string(entry.path().join("comm")) {
+        for entry in std::fs::read_dir("/proc/self/task")
+            .map_err(|e| format!("Skia read /proc/self/task: {e}"))?
+        {
+            let entry = entry.map_err(|e| format!("Skia enumerate /proc/self/task: {e}"))?;
+            let path = entry.path().join("comm");
+            let name = match std::fs::read(&path) {
                 Ok(name) => name,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("Skia thread discovery: {error}")),
+                Err(error) => return Err(format!("Skia read {}: {error}", path.display())),
             };
-            if name.trim() == "RenderEngine" {
-                let tid = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .parse::<i32>()
-                    .map_err(|e| e.to_string())?;
+            if name.trim_ascii() == b"RenderEngine" {
+                let tid = crate::procfs::ascii_unsigned(entry.file_name().as_bytes(), 10)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or("Skia /proc/self/task: invalid thread id")?;
                 render.push(tid);
             }
         }
@@ -264,35 +287,19 @@ mod android {
         // multi-display pools, before changing their shared executable code.
         let synchronous = matches!(crate::xdl::lzma::android_api_level(), 31 | 32);
         participants(main, current, &render_threads()?, synchronous)?;
-        let maps = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.to_string())?;
-        let line = maps
-            .lines()
-            .find(|l| l.contains("r-xp") && l.ends_with("/libc.so"))
-            .ok_or("libc text unavailable")?;
-        let (a, b) = line
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.split_once('-'))
-            .ok_or("invalid libc text range")?;
-        TEXT_START.store(
-            usize::from_str_radix(a, 16).map_err(|e| e.to_string())?,
-            Ordering::Release,
-        );
-        TEXT_END.store(
-            usize::from_str_radix(b, 16).map_err(|e| e.to_string())?,
-            Ordering::Release,
-        );
+        let maps = std::fs::read("/proc/self/maps")
+            .map_err(|e| format!("Skia read /proc/self/maps: {e}"))?;
+        let (start, end) = libc_text_range(&maps)?;
+        TEXT_START.store(start, Ordering::Release);
+        TEXT_END.store(end, Ordering::Release);
         let signal = reserve_signal()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             // The payload entry point starts this worker while the injector still borrows
             // SF/main. Do not signal that thread until the original call detaches.
-            let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
-            let tracer = status
-                .lines()
-                .find_map(|line| line.strip_prefix("TracerPid:"))
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .ok_or("missing TracerPid")?;
+            let status = std::fs::read("/proc/self/status")
+                .map_err(|e| format!("Skia read /proc/self/status: {e}"))?;
+            let tracer = tracer_pid(&status)?;
             if tracer != 0 {
                 if Instant::now() >= deadline {
                     return Err("Skia setup waiting for injector detach timed out".into());
@@ -355,6 +362,46 @@ pub(super) use android::with_idle_threads;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn libc_text_ignores_non_utf8_mapping_names() {
+        let maps = b"1000-2000 rw-p 0 00:00 0 [anon:\xff\xfe]\n\
+            3000-4000 r--p 0 08:01 1 /apex/com.android.runtime/lib64/bionic/libc.so\n\
+            4000-6000 r-xp 1000 08:01 1 /apex/com.android.runtime/lib64/bionic/libc.so\n\
+            6000-7000 rw-p 0 00:00 0 /data/\x80.so\n";
+        assert_eq!(libc_text_range(maps).unwrap(), (0x4000, 0x6000));
+    }
+
+    #[test]
+    fn libc_text_requires_valid_executable_mapping() {
+        for maps in [
+            &b"1000-2000 r--p 0 00:00 0 /libc.so\n"[..],
+            b"1000-2000 rw-p 0 00:00 0 /r-xp/libc.so\n",
+            b"2000-1000 r-xp 0 00:00 0 /libc.so\n",
+            b"\xff000-2000 r-xp 0 00:00 0 /libc.so\n",
+            b"1000-2000 r-xp 0 00:00 0 /libc.so.other\n",
+            b"",
+        ] {
+            assert!(libc_text_range(maps).is_err());
+        }
+    }
+
+    #[test]
+    fn tracer_status_ignores_non_utf8_names_but_requires_valid_pid() {
+        assert_eq!(tracer_pid(b"Name:\t\xff\nTracerPid:\t0\n").unwrap(), 0);
+        assert_eq!(
+            tracer_pid(b"Name:\t\xfe\nTracerPid:\t1234\n").unwrap(),
+            1234
+        );
+        for status in [
+            &b"Name:\t\xff\n"[..],
+            b"TracerPid:\t\xff\n",
+            b"TracerPid:\t-1\n",
+            b"TracerPid:\t4294967296\n",
+        ] {
+            assert!(tracer_pid(status).is_err());
+        }
+    }
+
     #[test]
     fn multi_display_workers_all_receive_distinct_slots_after_main() {
         let tids = participants(2191, 9000, &[3536, 2695, 3535], false).unwrap();

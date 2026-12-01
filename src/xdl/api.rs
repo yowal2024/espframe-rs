@@ -198,9 +198,8 @@ pub fn xdl_open(filename: &CStr, flags: i32) -> Result<XdlHandle, XdlError> {
 
         // Take an owned linker reference even when the image is already mapped.
         // Pre-N Android has no namespace-aware force-load entry point.
-        let linker_handle = unsafe {
-            libc::dlopen(filename.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
-        };
+        let linker_handle =
+            unsafe { libc::dlopen(filename.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         let linker_handle = if linker_handle.is_null() {
             crate::xdl::lzma::force_system_dlopen(filename)
         } else {
@@ -518,7 +517,9 @@ mod tests {
             "3000-4000 r-xp 00000000 08:01 1 /system/lib64/libtarget.so\n",
         );
         assert_eq!(
-            pathname_from_maps(maps, 0x3800).unwrap().as_c_str(),
+            pathname_from_maps(maps.as_bytes(), 0x3800)
+                .unwrap()
+                .as_c_str(),
             c"/system/lib64/libtarget.so"
         );
     }
@@ -534,23 +535,34 @@ mod tests {
         let maps = "2000-3000 r--p 00000000 08:01 1 /system/lib64/libfixture.so\n";
 
         assert_eq!(
-            mapped_pathname_from_maps(maps, 0x1000, &headers)
+            mapped_pathname_from_maps(maps.as_bytes(), 0x1000, &headers)
                 .unwrap()
                 .as_c_str(),
             c"/system/lib64/libfixture.so"
         );
     }
+
+    #[test]
+    fn mapped_pathname_preserves_non_utf8_and_space_bytes() {
+        let maps = b"1000-2000 rw-p 0 00:00 0 [anon:\xff]\n\
+            3000-4000 r-xp 0 08:01 1 /data/with  spaces/\xfe.so (deleted)\n";
+        assert_eq!(
+            pathname_from_maps(maps, 0x3800).unwrap().to_bytes(),
+            b"/data/with  spaces/\xfe.so"
+        );
+        assert!(pathname_from_maps(maps, 0x1800).is_none());
+    }
 }
 
 #[cfg(target_os = "android")]
 fn full_pathname(load_bias: usize, headers: &[Elf64Phdr]) -> Option<CString> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = std::fs::read("/proc/self/maps").ok()?;
     mapped_pathname_from_maps(&maps, load_bias, headers)
 }
 
 #[cfg(any(target_os = "android", test))]
 fn mapped_pathname_from_maps(
-    maps: &str,
+    maps: &[u8],
     load_bias: usize,
     headers: &[Elf64Phdr],
 ) -> Option<CString> {
@@ -564,38 +576,14 @@ fn mapped_pathname_from_maps(
 }
 
 #[cfg(any(target_os = "android", test))]
-fn pathname_from_maps(maps: &str, base: usize) -> Option<CString> {
-    for line in maps.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(range) = fields.next() else {
+fn pathname_from_maps(maps: &[u8], base: usize) -> Option<CString> {
+    for line in maps.split(|&byte| byte == b'\n') {
+        let Ok(entry) = crate::procfs::parse_map_line(line) else {
             continue;
         };
-        let Some(_permissions) = fields.next() else {
-            continue;
-        };
-        let Some(_offset) = fields.next() else {
-            continue;
-        };
-        let Some(_device) = fields.next() else {
-            continue;
-        };
-        let Some(_inode) = fields.next() else {
-            continue;
-        };
-        let Some(pathname) = fields.next() else {
-            continue;
-        };
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let Ok(start) = usize::from_str_radix(start, 16) else {
-            continue;
-        };
-        let Ok(end) = usize::from_str_radix(end, 16) else {
-            continue;
-        };
-        if base >= start && base < end && pathname.starts_with('/') {
-            return CString::new(pathname.as_bytes()).ok();
+        if base as u64 >= entry.start && (base as u64) < entry.end && entry.path.starts_with(b"/") {
+            let path = entry.path.strip_suffix(b" (deleted)").unwrap_or(entry.path);
+            return CString::new(path).ok();
         }
     }
     None

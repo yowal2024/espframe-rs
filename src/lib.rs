@@ -20,6 +20,8 @@ pub mod payload_format;
 pub mod payload_handoff;
 pub mod physics;
 pub mod projection;
+#[cfg(any(target_os = "android", test))]
+mod procfs;
 #[cfg(feature = "xdl")]
 pub mod render;
 #[cfg(feature = "xdl")]
